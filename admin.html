@@ -2807,6 +2807,28 @@ const firebaseConfig = {
 const SL_VAPID_KEY = "BECCAI_x3yJKrKBHuLM-w3Yt3Ca5o8nDJMb34tDiBJDghgqWqW_QGAfBp8DEBiin-bSK8PWa3R0shn2qdOQFMXY";
 const FIREBASE_CONFIGURED = firebaseConfig.apiKey !== "YOUR_API_KEY";
 
+/* ── Fixed default admin login ────────────────────────────────────────
+   Auto-created the very first time this Admin Portal is opened AND no
+   administrator exists yet in Firebase (see checkFirstRun/
+   provisionDefaultAdmin below) — so the portal is immediately usable
+   with a known email/password instead of requiring someone to fill out
+   a setup form first.
+
+   Once you log in and change the password from Settings → Security →
+   Change Password, that new password is the real one from then on —
+   Firebase Auth is the single source of truth for it, and nothing in
+   this app ever resets it back to the value below. It stays whatever
+   you set it to, permanently, until you deliberately change it again.
+
+   SECURITY NOTE: this file ships to every visitor's browser, so these
+   two values are technically visible to anyone who inspects the page
+   source. That's fine for a brand-new deployment where no admin has
+   ever logged in yet — but change this password immediately after
+   your first login, and consider editing the values below to something
+   only you know before your first real deploy. */
+const DEFAULT_ADMIN_EMAIL = "admin@snedlink.local";
+const DEFAULT_ADMIN_PASSWORD = "ChangeMe@2026!";
+
 // Backend URL for the Express API that replaced Cloud Functions —
 // createTeacherAccount, createParentAccount, and alert/notification
 // creation now go through this instead of firebase.functions().
@@ -7343,10 +7365,54 @@ async function checkFirstRun(){
     // created from the Teacher Portal's Admin Console instead of here.
     const usnap = await db.collection('users').where('role','==','admin').limit(1).get();
     if (!usnap.empty){ showLoginScreen(); return; }
-    showSetupScreen();
+    await provisionDefaultAdmin();
   }catch(err){
     console.error('Failed to check for existing admins:', err);
     showLoginScreen('Could not reach the database. Check your connection and Firebase configuration.');
+  }
+}
+/* FIX: this used to always show a manual "create the first admin" form
+   that required someone to type in a name/email/password before the
+   portal was usable at all. Now the very first visit auto-creates ONE
+   fixed, known admin account — see DEFAULT_ADMIN_EMAIL/PASSWORD above —
+   so there's a guaranteed way in from day one. Falls back to the old
+   manual form only if the auto-create itself fails (e.g. that email is
+   somehow already taken by a non-admin account). */
+async function provisionDefaultAdmin(){
+  try{
+    suppressAutoAuthHandling = true;
+    const cred = await auth.createUserWithEmailAndPassword(DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD);
+    await cred.user.updateProfile({displayName:'System Administrator'});
+    await db.collection('admins').doc(cred.user.uid).set({
+      name:'System Administrator', email: DEFAULT_ADMIN_EMAIL, role:'System Administrator',
+      phone:'', school:'', address:'',
+      termsAccepted:false, termsVersion:null, termsAcceptedAt:null,
+      createdAt:new Date().toISOString(),
+    });
+    // Mirror into the shared users/{uid} collection (role:'admin') so this
+    // same login also works in the Teacher Portal's Admin Console and is
+    // recognized by the shared backend / push notification system.
+    await db.collection('users').doc(cred.user.uid).set({
+      name:'System Administrator', email: DEFAULT_ADMIN_EMAIL, role:'admin', status:'active', fcmTokens:[],
+      createdAt:new Date().toISOString(),
+    }, {merge:true});
+    suppressAutoAuthHandling = false;
+    // Run the normal post-login sequence, same as a real login would.
+    await loadAdminProfile(cred.user);
+    STATE.session.loggedIn = true;
+    startRealtimeSync();
+    afterLoginCheck();
+    // Land directly on Change Password with the default credentials
+    // spelled out, so changing it is the obvious next action rather
+    // than something easy to forget.
+    setTimeout(()=>{
+      navigate('changepassword');
+      toast(`Default admin account created (${DEFAULT_ADMIN_EMAIL}). Please set a real password now — this default should only be used once.`, 'success');
+    }, 300);
+  }catch(err){
+    suppressAutoAuthHandling = false;
+    console.error('Default admin auto-provision failed, falling back to manual setup:', err);
+    showSetupScreen('Could not auto-create the default admin account — it may already exist under a different role, or that email is taken. Please create one manually.');
   }
 }
 function showConfigNeededScreen(){
