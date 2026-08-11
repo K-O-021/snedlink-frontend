@@ -7360,15 +7360,56 @@ async function loadAdminProfile(user){
 async function checkFirstRun(){
   try{
     const snap = await db.collection('admins').limit(1).get();
-    if (!snap.empty){ showLoginScreen(); return; }
-    // Also check the shared users/ collection, in case the first admin was
-    // created from the Teacher Portal's Admin Console instead of here.
     const usnap = await db.collection('users').where('role','==','admin').limit(1).get();
-    if (!usnap.empty){ showLoginScreen(); return; }
+    const hasAnyAdmin = !snap.empty || !usnap.empty;
+    if (hasAnyAdmin){
+      // FIX: this used to stop here whenever ANY admin already existed —
+      // which, on an already-deployed system like this one, is every
+      // time. That meant the fixed default account was never actually
+      // created, so logging in with it correctly failed as "Incorrect
+      // email or password" (it genuinely didn't exist in Firebase Auth).
+      // Now the fixed login is guaranteed to exist independently of
+      // whatever other admin accounts you already have — this runs
+      // quietly in the background without disturbing the login screen.
+      showLoginScreen();
+      ensureDefaultAdminExists();
+      return;
+    }
     await provisionDefaultAdmin();
   }catch(err){
     console.error('Failed to check for existing admins:', err);
     showLoginScreen('Could not reach the database. Check your connection and Firebase configuration.');
+  }
+}
+/* Makes sure DEFAULT_ADMIN_EMAIL exists in Firebase Auth even when other
+   admin accounts already exist — creating an account also signs the
+   browser in as that account, so this signs back out immediately
+   afterward to avoid hijacking whatever session the person actually
+   looking at the login screen is about to start. Silent no-op if the
+   fixed account already exists (the normal case after its first run). */
+async function ensureDefaultAdminExists(){
+  try{
+    const methods = await auth.fetchSignInMethodsForEmail(DEFAULT_ADMIN_EMAIL);
+    if (methods && methods.length) return; // already exists — nothing to do
+    suppressAutoAuthHandling = true;
+    const cred = await auth.createUserWithEmailAndPassword(DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD);
+    await cred.user.updateProfile({displayName:'System Administrator'});
+    await db.collection('admins').doc(cred.user.uid).set({
+      name:'System Administrator', email: DEFAULT_ADMIN_EMAIL, role:'System Administrator',
+      phone:'', school:'', address:'',
+      termsAccepted:false, termsVersion:null, termsAcceptedAt:null,
+      createdAt:new Date().toISOString(),
+    });
+    await db.collection('users').doc(cred.user.uid).set({
+      name:'System Administrator', email: DEFAULT_ADMIN_EMAIL, role:'admin', status:'active', fcmTokens:[],
+      createdAt:new Date().toISOString(),
+    }, {merge:true});
+    await auth.signOut();
+    suppressAutoAuthHandling = false;
+    console.info('Default admin account created as a guaranteed fallback login.');
+  }catch(err){
+    suppressAutoAuthHandling = false;
+    console.error('Could not ensure default admin account exists:', err);
   }
 }
 /* FIX: this used to always show a manual "create the first admin" form
